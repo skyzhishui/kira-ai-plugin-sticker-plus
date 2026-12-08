@@ -76,6 +76,14 @@ PENDING_RECORD_MAX_AGE = 60.0
 # scheduled a sticker in the meantime.
 PENDING_SWEEP_MAX_AGE = 300.0
 
+# Replay identities (see _schedule_sticker_send) are bounded by entry count,
+# never by age: an age-based bound is exactly what made a replayed tag slip
+# through once the rest of the reply outlived PENDING_RECORD_MAX_AGE. They are
+# drained per step together with the pending bucket, so this cap only has to
+# stop (sid, event_id) pairs whose step never reached the hook from growing
+# without limit.
+REPLAY_IDENTITY_MAX_ENTRIES = 512
+
 # Grace period on shutdown: in-flight background sends are awaited (not
 # cancelled) for at most this long before components are torn down, so
 # stickers already scheduled still go out without blocking shutdown forever.
@@ -273,6 +281,12 @@ class StickerPlusPlugin(BasePlugin):
         self._stealer: Optional[EmojiStealer] = None
         # sid -> pending background sends awaiting their history record.
         self._pending_sends: dict[str, list[_PendingStickerSend]] = {}
+        # (sid, event_id) -> raw tag bodies already scheduled for that event.
+        # Kept apart from the pending bucket on purpose: the bucket is pruned
+        # by age (a record that outlived its turn must not ride along into the
+        # next turn's reminder), while a replayed tag must stay recognisable
+        # for as long as the event lives - see _schedule_sticker_send.
+        self._replay_identities: dict[tuple[str, str], list[str]] = {}
         # Strong references so fire-and-forget send tasks are never GC'd.
         self._bg_sends: set[asyncio.Task] = set()
         # (The grace choice for teardown lives on _process_shutting_down at
@@ -364,6 +378,7 @@ class StickerPlusPlugin(BasePlugin):
         self._closing = True
         # Pending records die with this instance (hot reload boundary).
         self._pending_sends.clear()
+        self._replay_identities.clear()
         # Give in-flight background sends a bounded grace period instead of
         # cancelling them: a sticker already scheduled should still go out,
         # and its task keeps using the (snapshot) manager and the database
@@ -608,27 +623,35 @@ class StickerPlusPlugin(BasePlugin):
         # stickers are picked and sent. Verified end to end against the real
         # parse path (both parses of one reply).
         #
-        # A record still in this sid's bucket belongs to the current step -
-        # the step-result hook drains the bucket once per step - so event id
-        # plus raw tag body identifies the same occurrence. Records from an
-        # earlier turn carry a different event id, and an occurrence without
-        # one (very old hosts, direct callers) is never deduplicated.
+        # The replay identity therefore lives in its own registry rather than
+        # being read off the pending bucket: the bucket is pruned by age above
+        # (PENDING_RECORD_MAX_AGE for the current sid), so a reply whose
+        # remaining generation or tool calls outlive that TTL used to lose the
+        # identity before the framework's re-parse and send a second sticker.
+        # The registry is drained per step with the bucket and bounded by
+        # entry count instead.
+        #
+        # Records from an earlier turn carry a different event id, and an
+        # occurrence without one (very old hosts, direct callers) is never
+        # deduplicated.
         #
         # Trade-off: two tags with the same body inside ONE step collapse
         # into a single sticker; separate steps are unaffected.
         identity = tag_value if tag_value else emotion
-        if event_id and any(
-            record.event_id == event_id and record.tag_value == identity
-            for record in bucket
-        ):
-            logger.info(
-                "sticker_plus duplicate handle for the same tag skipped "
-                "(sid=%s, event=%s, tag=%r): a send is already scheduled",
-                sid,
-                event_id,
-                identity,
-            )
-            return
+        if event_id:
+            key = (sid, event_id)
+            seen = self._replay_identities.setdefault(key, [])
+            if identity in seen:
+                logger.info(
+                    "sticker_plus duplicate handle for the same tag skipped "
+                    "(sid=%s, event=%s, tag=%r): a send is already scheduled",
+                    sid,
+                    event_id,
+                    identity,
+                )
+                return
+            seen.append(identity)
+            self._prune_replay_identities(keep=key)
         pending = _PendingStickerSend(tag_value=identity, event_id=event_id)
         bucket.append(pending)
         self._pending_sends[sid] = bucket
@@ -637,6 +660,23 @@ class StickerPlusPlugin(BasePlugin):
         )
         self._bg_sends.add(task)
         task.add_done_callback(self._bg_sends.discard)
+
+    def _prune_replay_identities(self, keep: tuple[str, str]) -> None:
+        """Cap the replay-identity registry by dropping its oldest entries.
+
+        Insertion order is the eviction order, so entries whose step never
+        reached the hook are dropped first. ``keep`` (the entry just touched)
+        is never evicted, otherwise the cap could defeat the very dedupe it
+        is meant to bound.
+        """
+        if len(self._replay_identities) <= REPLAY_IDENTITY_MAX_ENTRIES:
+            return
+        for old_key in list(self._replay_identities):
+            if len(self._replay_identities) <= REPLAY_IDENTITY_MAX_ENTRIES:
+                break
+            if old_key == keep:
+                continue
+            self._replay_identities.pop(old_key, None)
 
     async def _send_picked_sticker(
         self, manager, emotion: str, recent_context: str, sid: str, pending: _PendingStickerSend
@@ -694,6 +734,11 @@ class StickerPlusPlugin(BasePlugin):
         raw = getattr(step_result, "raw_output", "") or ""
         if "<sticker_plus" not in raw:
             return
+        # This step consumed its tags: drop their replay identities together
+        # with the pending bucket, so the next step of the same event may use
+        # the same emotion again.
+        for key in [k for k in self._replay_identities if k[0] == event.sid]:
+            self._replay_identities.pop(key, None)
         pending_list = self._pending_sends.pop(event.sid, None)
         if not pending_list:
             return

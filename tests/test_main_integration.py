@@ -289,6 +289,65 @@ async def test_sticker_plus_duplicate_handle_deduped(plugin):
 
 
 @pytest.mark.asyncio
+async def test_sticker_plus_replay_survives_pending_record_expiry(plugin):
+    """A replay must still be recognised after the pending record aged out.
+
+    The pending bucket is pruned by age (PENDING_RECORD_MAX_AGE) so a record
+    that outlived its turn cannot ride along into the next turn's reminder.
+    Reading the replay identity off that bucket meant a reply whose remaining
+    generation or tool calls took longer than the TTL lost the identity before
+    the framework's re-parse - and a second sticker went out.
+    """
+    await add_tagged_emojis(plugin, count=2)
+
+    event = make_batch_event()
+    event.event_id = "evt-slow"
+    tag = plugin._build_sticker_plus_tag(event)
+
+    assert await tag.handle("调皮") == []
+    # The rest of the reply takes longer than the pending-record TTL.
+    for record in plugin._pending_sends[SID]:
+        record.created_at = time.monotonic() - (main_mod.PENDING_RECORD_MAX_AGE + 1.0)
+
+    assert await tag.handle("调皮") == []
+
+    step_result = make_step_result("<msg><sticker_plus>调皮</sticker_plus></msg>")
+    await plugin.attach_sticker_send_record(event, step_result)
+    # Every scheduled background send must settle before counting.
+    if plugin._bg_sends:
+        await asyncio.gather(*list(plugin._bg_sends), return_exceptions=True)
+
+    assert len(plugin.ctx.sent_chains) == 1, (
+        "a replay past the pending-record TTL must not send twice"
+    )
+
+
+@pytest.mark.asyncio
+async def test_sticker_plus_replay_identities_are_capped(plugin):
+    """The identity registry is bounded and never evicts the current entry."""
+    await add_tagged_emojis(plugin, count=1)
+
+    event = make_batch_event()
+    event.event_id = "evt-current"
+    tag = plugin._build_sticker_plus_tag(event)
+
+    # Entries whose step never reached the hook must not grow without limit.
+    for i in range(main_mod.REPLAY_IDENTITY_MAX_ENTRIES + 32):
+        plugin._replay_identities[(SID, f"evt-stale-{i}")] = ["开心"]
+
+    await tag.handle("调皮")
+    assert len(plugin._replay_identities) <= main_mod.REPLAY_IDENTITY_MAX_ENTRIES
+    # The entry just written must survive the cap, or the cap would defeat
+    # the dedupe it exists to bound.
+    assert plugin._replay_identities[(SID, "evt-current")] == ["调皮"]
+
+    step_result = make_step_result("<msg><sticker_plus>调皮</sticker_plus></msg>")
+    await plugin.attach_sticker_send_record(event, step_result)
+    # Drained with the pending bucket once the step consumed its tags.
+    assert not [k for k in plugin._replay_identities if k[0] == SID]
+
+
+@pytest.mark.asyncio
 async def test_sticker_plus_duplicate_handle_across_steps_still_sends(plugin):
     """The step-result hook drains the bucket, so a later step sends again."""
     await add_tagged_emojis(plugin, count=2)
