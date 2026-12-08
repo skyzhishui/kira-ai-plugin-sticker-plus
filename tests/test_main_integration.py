@@ -310,22 +310,31 @@ async def test_sticker_plus_duplicate_handle_across_steps_still_sends(plugin):
 
 @pytest.mark.asyncio
 async def test_sticker_plus_duplicate_handle_across_events_still_sends(plugin):
-    """Dedupe is scoped to one event: the next turn may send again."""
+    """The event id is what separates a replay from the next turn.
+
+    The first record is deliberately left in the bucket: a turn interrupted
+    before its step-result hook leaves exactly that behind, and the next turn
+    must still send. Draining the bucket first (as a finished step does) would
+    let this test pass even without the event id comparison, so it would only
+    re-check the per-step cleanup already covered by the cross-step test.
+    """
     await add_tagged_emojis(plugin, count=2)
 
     first = make_batch_event()
     first.event_id = "evt-1"
     await plugin._build_sticker_plus_tag(first).handle("调皮")
-    first_step = make_step_result("<msg><sticker_plus>调皮</sticker_plus></msg>")
-    await plugin.attach_sticker_send_record(first, first_step)
 
     second = make_batch_event()
     second.event_id = "evt-2"
     await plugin._build_sticker_plus_tag(second).handle("调皮")
-    second_step = make_step_result("<msg><sticker_plus>调皮</sticker_plus></msg>")
-    await plugin.attach_sticker_send_record(second, second_step)
 
+    # Same sid, same tag body, different events: both records must survive.
+    assert len(plugin._pending_sends[SID]) == 2
+
+    step_result = make_step_result("<msg><sticker_plus>调皮</sticker_plus></msg>")
+    await plugin.attach_sticker_send_record(second, step_result)
     assert len(plugin.ctx.sent_chains) == 2
+    assert step_result.raw_output.count("<system_reminder>") == 2
 
 
 @pytest.mark.asyncio
