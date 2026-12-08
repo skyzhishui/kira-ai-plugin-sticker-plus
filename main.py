@@ -185,6 +185,12 @@ class _PendingStickerSend:
     # detail carries the reason.
     ok: bool = False
     detail: str = ""
+    # Identity of the tag occurrence that scheduled this send: the raw tag
+    # body plus the id of the event it was parsed from. Used to recognise a
+    # replayed tag and collapse it onto this record instead of sending a
+    # second sticker (see _schedule_sticker_send).
+    tag_value: str = ""
+    event_id: str = ""
 
     def age_ok(self, max_age: float = PENDING_RECORD_MAX_AGE) -> bool:
         """False once the record is older than ``max_age`` seconds.
@@ -513,6 +519,9 @@ class StickerPlusPlugin(BasePlugin):
             m.message_str for m in event.messages if m.message_str
         )
         recent_context = batch_text[-500:]
+        # Identity of the parse this tag belongs to, carried into the schedule
+        # so a replayed tag can be recognised (see _schedule_sticker_send).
+        event_id = str(getattr(event, "event_id", "") or "")
 
         class StickerPlusTag(BaseTag):
             name = "sticker_plus"
@@ -522,10 +531,13 @@ class StickerPlusPlugin(BasePlugin):
                 # Must never raise: a tag handle exception aborts the whole
                 # reply in send_xml_messages.
                 try:
+                    raw_value = str(value or "")
                     plugin._schedule_sticker_send(
-                        emotion=str(value or "").strip(),
+                        emotion=raw_value.strip(),
                         recent_context=recent_context,
                         sid=event.sid,
+                        tag_value=raw_value,
+                        event_id=event_id,
                     )
                 except Exception:
                     logger.exception("sticker_plus schedule failed")
@@ -533,8 +545,20 @@ class StickerPlusPlugin(BasePlugin):
 
         return StickerPlusTag()
 
-    def _schedule_sticker_send(self, emotion: str, recent_context: str, sid: str) -> None:
-        """Register a pending send and fire the background pick-and-send task."""
+    def _schedule_sticker_send(
+        self,
+        emotion: str,
+        recent_context: str,
+        sid: str,
+        tag_value: str = "",
+        event_id: str = "",
+    ) -> None:
+        """Register a pending send and fire the background pick-and-send task.
+
+        ``tag_value`` (raw tag body) and ``event_id`` identify the tag
+        occurrence; they are optional so direct callers keep working, and an
+        occurrence without an event id is never deduplicated.
+        """
         if not emotion:
             logger.warning("sticker_plus tag got empty emotion, skipped")
             return
@@ -554,7 +578,6 @@ class StickerPlusPlugin(BasePlugin):
         # self._manager inside the task would then raise AttributeError on a
         # None (recorded as a bogus "internal error" send failure).
         manager = self._manager
-        pending = _PendingStickerSend()
         # Prune every sid's bucket, not just this one: a turn interrupted
         # before its step-result hook never pops its bucket, so without a
         # sweep the dict keys would accumulate forever.
@@ -573,6 +596,40 @@ class StickerPlusPlugin(BasePlugin):
             else:
                 self._pending_sends.pop(b_sid, None)
         bucket = self._pending_sends.get(sid, [])
+        # One <sticker_plus> occurrence must schedule exactly one send.
+        #
+        # Early-send plugins parse every streamed <msg> segment themselves to
+        # deliver it before the framework does, and they only count a segment
+        # as delivered when the parse produced a message chain they could
+        # actually send. This tag returns [] - the sticker goes out from a
+        # detached task, never as a message element - so such a plugin sees
+        # "nothing delivered", hands the segment back, and the framework
+        # parses it a second time: handle() runs twice and two different
+        # stickers are picked and sent. Verified end to end against the real
+        # parse path (both parses of one reply).
+        #
+        # A record still in this sid's bucket belongs to the current step -
+        # the step-result hook drains the bucket once per step - so event id
+        # plus raw tag body identifies the same occurrence. Records from an
+        # earlier turn carry a different event id, and an occurrence without
+        # one (very old hosts, direct callers) is never deduplicated.
+        #
+        # Trade-off: two tags with the same body inside ONE step collapse
+        # into a single sticker; separate steps are unaffected.
+        identity = tag_value if tag_value else emotion
+        if event_id and any(
+            record.event_id == event_id and record.tag_value == identity
+            for record in bucket
+        ):
+            logger.info(
+                "sticker_plus duplicate handle for the same tag skipped "
+                "(sid=%s, event=%s, tag=%r): a send is already scheduled",
+                sid,
+                event_id,
+                identity,
+            )
+            return
+        pending = _PendingStickerSend(tag_value=identity, event_id=event_id)
         bucket.append(pending)
         self._pending_sends[sid] = bucket
         task = asyncio.create_task(

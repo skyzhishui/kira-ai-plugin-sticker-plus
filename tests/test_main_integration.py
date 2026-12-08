@@ -263,6 +263,100 @@ async def test_sticker_plus_multiple_tags_multiple_records(plugin):
 
 
 @pytest.mark.asyncio
+async def test_sticker_plus_duplicate_handle_deduped(plugin):
+    """One tag occurrence must schedule exactly one send.
+
+    Early-send plugins parse every streamed segment to deliver it ahead of
+    the framework. This tag returns [] (the sticker is sent by a detached
+    task), so such a plugin sees nothing delivered, hands the segment back,
+    and the framework parses it a second time - handle() runs twice and two
+    different stickers go out.
+    """
+    await add_tagged_emojis(plugin, count=2)
+
+    event = make_batch_event()
+    event.event_id = "evt-dup"
+    tag = plugin._build_sticker_plus_tag(event)
+    assert await tag.handle("调皮") == []
+    # Framework re-parse of the same segment.
+    assert await tag.handle("调皮") == []
+
+    step_result = make_step_result("<msg><sticker_plus>调皮</sticker_plus></msg>")
+    await plugin.attach_sticker_send_record(event, step_result)
+    assert len(plugin.ctx.sent_chains) == 1, "a replayed tag must not send twice"
+    assert step_result.raw_output.count("<system_reminder>") == 1
+    assert SID not in plugin._pending_sends
+
+
+@pytest.mark.asyncio
+async def test_sticker_plus_duplicate_handle_across_steps_still_sends(plugin):
+    """The step-result hook drains the bucket, so a later step sends again."""
+    await add_tagged_emojis(plugin, count=2)
+
+    event = make_batch_event()
+    event.event_id = "evt-steps"
+    tag = plugin._build_sticker_plus_tag(event)
+
+    await tag.handle("调皮")
+    first_step = make_step_result("<msg><sticker_plus>调皮</sticker_plus></msg>")
+    await plugin.attach_sticker_send_record(event, first_step)
+
+    await tag.handle("调皮")
+    second_step = make_step_result("<msg><sticker_plus>调皮</sticker_plus></msg>")
+    await plugin.attach_sticker_send_record(event, second_step)
+
+    assert len(plugin.ctx.sent_chains) == 2
+
+
+@pytest.mark.asyncio
+async def test_sticker_plus_duplicate_handle_across_events_still_sends(plugin):
+    """The event id is what separates a replay from the next turn.
+
+    The first record is deliberately left in the bucket: a turn interrupted
+    before its step-result hook leaves exactly that behind, and the next turn
+    must still send. Draining the bucket first (as a finished step does) would
+    let this test pass even without the event id comparison, so it would only
+    re-check the per-step cleanup already covered by the cross-step test.
+    """
+    await add_tagged_emojis(plugin, count=2)
+
+    first = make_batch_event()
+    first.event_id = "evt-1"
+    await plugin._build_sticker_plus_tag(first).handle("调皮")
+
+    second = make_batch_event()
+    second.event_id = "evt-2"
+    await plugin._build_sticker_plus_tag(second).handle("调皮")
+
+    # Same sid, same tag body, different events: both records must survive.
+    assert len(plugin._pending_sends[SID]) == 2
+
+    step_result = make_step_result("<msg><sticker_plus>调皮</sticker_plus></msg>")
+    await plugin.attach_sticker_send_record(second, step_result)
+    assert len(plugin.ctx.sent_chains) == 2
+    assert step_result.raw_output.count("<system_reminder>") == 2
+
+
+@pytest.mark.asyncio
+async def test_sticker_plus_distinct_tag_bodies_are_not_deduped(plugin):
+    """The dedupe key is the raw tag body, not the stripped emotion."""
+    await add_tagged_emojis(plugin, count=2)
+
+    event = make_batch_event()
+    event.event_id = "evt-bodies"
+    tag = plugin._build_sticker_plus_tag(event)
+    await tag.handle("调皮")
+    await tag.handle("调皮 ")
+
+    step_result = make_step_result(
+        "<msg><sticker_plus>调皮</sticker_plus></msg>"
+        "<msg><sticker_plus>调皮 </sticker_plus></msg>"
+    )
+    await plugin.attach_sticker_send_record(event, step_result)
+    assert len(plugin.ctx.sent_chains) == 2
+
+
+@pytest.mark.asyncio
 async def test_sticker_plus_gate_requires_tag_in_output(plugin):
     await add_tagged_emojis(plugin, count=1)
 
